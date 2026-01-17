@@ -1,0 +1,105 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    # Explicitly use Desktop PowerShell for better compatibility with netsh/legacy commands
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          # Enable Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+
+          # Remove existing rule if exists (ErrorAction SilentlyContinue prevents failure if rule is missing)
+          Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
+          
+          # Allow RDP traffic (Port 3389)
+          New-NetFirewallRule -DisplayName "RDP-Tailscale" -Direction Inbound -LocalPort 3389 -Protocol TCP -Action Allow
+
+      - name: Create RDP User
+        run: |
+          # Generate a random 16-character complex password
+          Add-Type -AssemblyName System.Web
+          $password = [System.Web.Security.Membership]::GeneratePassword(16, 2)
+          
+          # Create User
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -Description "Debug User"
+          
+          # Add to Admin Groups
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          
+          # Save credentials to Env for later steps (Masking prevents GitHub from hiding it in logs unnecessarily)
+          # We purposefully do NOT register this as a secret so you can see it in the logs for debugging.
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASSWORD=$password"
+          
+          Write-Host "User 'RDP' created successfully."
+
+      - name: Install Tailscale
+        run: |
+          # Use the latest stable URL rather than a hardcoded version
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe"
+          $installerPath = "$env:TEMP\tailscale-setup.exe"
+          
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process -FilePath $installerPath -ArgumentList "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          # Connect to Tailscale
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname="gh-runner-$env:GITHUB_RUN_ID" --accept-routes
+          
+          # Wait for IP allocation
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 20) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              if ($tsIP) { break }
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "Failed to retrieve Tailscale IP."
+              exit 1
+          }
+          
+          Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$tsIP"
+          Write-Host "Tailscale IP assigned: $tsIP"
+
+      - name: Verify Connection & Display Info
+        run: |
+          Write-Host "`n============================================="
+          Write-Host "          RDP CONNECTION DETAILS           "
+          Write-Host "============================================="
+          Write-Host "IP Address : $env:TAILSCALE_IP"
+          Write-Host "Username   : RDP"
+          Write-Host "Password   : $env:RDP_PASSWORD"
+          Write-Host "=============================================`n"
+          
+          # Simple connectivity check
+          $conn = Test-NetConnection -ComputerName "localhost" -Port 3389
+          if ($conn.TcpTestSucceeded) {
+              Write-Host "SUCCESS: RDP Port 3389 is open and listening locally."
+          } else {
+              Write-Error "FAILURE: RDP Port 3389 is not reachable."
+          }
+
+      - name: Maintain Session
+        run: |
+          Write-Host "Session active. Press 'Cancel Workflow' in GitHub Actions to stop."
+          while ($true) {
+              Start-Sleep -Seconds 60
+          }
